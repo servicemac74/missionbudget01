@@ -71,9 +71,29 @@ Other things worth checking in the printed report:
   different value - expected when the reconciliation pipeline corrects an
   amount, flips something to paid, or syncs a week/date).
 
+## Review checkpoint (send Chris the handoff file before deploying)
+
+Added 2026-11-16 at Chris's request: whenever a new
+`HANDOFF_COPY_...vNN.xlsx` is built - whether from raw bank files, from a
+hand-categorized live edit, or (once wired up) from `budget-ingest-app`'s
+staged pull - copy it into
+`_budget_ingest_analysis/pending_review/` (see that folder's own
+`README.md` for the full lifecycle) and **send Chris that copy, then wait
+for his explicit go-ahead before running the dashboard build below.** He
+wants the chance to open the actual workbook himself and do a visual
+check, especially when he's at a computer and the handoff was built
+while he was on mobile or away. This applies even when a build was
+triggered by the app marking a pull "ready" - don't chain straight
+through from write-plan to dashboard push without this pause, regardless
+of what kicked the build off. Once Chris confirms, move the file from
+`pending_review/` into `archive/` before or right after this deploy step
+(same local-only, never-synced policy as the rest of `archive/`).
+
 ## Deploy
 
-Only after reviewing the validation report and the output file:
+Only after Chris has confirmed the handoff file itself (see the review
+checkpoint above) and you've reviewed the validation report and the
+output file:
 
 ```bash
 cp build/<out.html> index.html
