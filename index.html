@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!--
-  Budget Bill Tracker Template v16
+  Budget Bill Tracker Template v18
   ════════════════════════════════
   Companion spec: Budget_Build_And_Workflow_Spec_v14_26_09_17.md
   Companion changelog: Budget_Session_Changelog_v9_26_09_17.md
@@ -17,8 +17,10 @@
     6. Header title text node inside hdr-title div
     7. _config block — Firebase project credentials
     8. WEEK_DATA / CAT_MAP / ACCT_BALANCES in [BEGIN INJECT WEEK_DATA] block
+    9. BUILD_YYYYMM constant in the FIRESTORE LIVE READ MODULE (FS) — update
+       to the month this build represents, e.g. '202611' for November 2026
 
-  Any change outside those eight locations is a template version bump.
+  Any change outside those nine locations is a template version bump.
   See spec §4 and §8 before touching anything else.
 
   INJECT BLOCK COLLISION RULE (permanent — see spec §10.7):
@@ -33,6 +35,33 @@
   only once in the file, in its own standalone <script> tag).
 
   Template version history:
+    v18 — 2026-12-11 — Firestore live read. New FIRESTORE LIVE READ MODULE
+         (FS), added after the FIREBASE SYNC MODULE (FB), self-contained the
+         same way STAGED/REVIEW/WAR ROOM already are. Read-only `onSnapshot`
+         listener on the real `budgetLines` Firestore collection (project
+         mcdonald-budget-01 — security rules confirmed open, no auth, same
+         posture FB's RTDB path already relies on). Matches each live doc to
+         a BILLS entry by `uid` (shape 1 — a real posted T1 transaction,
+         always treated as paid) or by `sub` + `priority` + `week` (shapes
+         2/3/5/6; shape 4 matches by `sub` + `priority` only — it pools a
+         whole month into one doc, no week segment). Every match is first
+         checked against BUILD_YYYYMM (new editable location 9) — budgetLines
+         is upsert-only and never deletes, so without this guard a same-named
+         week+sub slot from an earlier month could collide (confirmed real
+         risk: med_doctor_visits/auto_gas_wk2 — see DESIGN doc Update #12).
+         One-directional only: FS flips a bill from unpaid→paid, never the
+         reverse — Firestore can confirm a payment the static build doesn't
+         know about yet, but it never retracts one. Every flip is pushed
+         through FB.scheduleWrite() (same SYNC INVARIANT call-site pattern as
+         applyDrop()/_applyDrop()) so it propagates to every device exactly
+         like a manual drag already does — no new sync channel. Firestore SDK
+         failures are silent/best-effort; the existing RTDB tap-sync and
+         static BILLS.paid stay authoritative if FS can't reach Firestore.
+         Added `firebase-firestore-compat.js` SDK script tag (same 9.23.0
+         pin as the existing app/database compat tags). No change to FB, the
+         Bills page UI, or drag/drop mechanics — still a 2-column Unpaid/Paid
+         layout; a 3rd "Processing" column (DESIGN doc Update #11) remains a
+         distinct, not-yet-built follow-up. See DESIGN doc Updates #12/#13.
     v17 — 2026-11-05 — Shared STG store: per-page 'Include staged' switch (default off) + '+ Staged' button on
          Bills / Mid-Month / Weekly / War Room; staged amounts layered on at display time only. Weekly grid now shows
          8-day weeks in full (--wk-cols). STAGED page: 7th tab (data-bv="s", #page-s, Staged module, new
@@ -177,7 +206,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Bills — November 2026</title>
-<!-- template v17 -->
+<!-- template v18 -->
 
 <!-- ═══════════════════════════════════════════════════════════════════════
      PWA — Progressive Web App install support (template v3)
@@ -208,6 +237,8 @@
 <!-- Firebase Compat SDK 9.23.0 — project: mcdonald-budget-01 — do not change version without template bump -->
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
+<!-- Firestore compat SDK — template v18 — read-only live sync, see FIRESTORE LIVE READ MODULE (FS) below -->
+<script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
 
 <!-- ═══════════════════════════════════════════════════════════════════════
      SERVICE WORKER REGISTRATION (template v4)
@@ -4166,6 +4197,122 @@ var FB = (function(){
   return { scheduleWrite: scheduleWrite };
 })();
 // ── END FIREBASE SYNC MODULE ──────────────────────────────────────────────────
+
+// ── FIRESTORE LIVE READ MODULE ────────────────────────────────────────────────
+// LOCKED (template v18). Added 2026-12-11 — see DESIGN doc Updates #12/#13
+// (APP TEMPLATES/missionbudget01/DESIGN - Firestore schema proposal...md).
+// Read-only. Never writes to Firestore — writes still only ever go to RTDB,
+// via FB above. Firestore security rules for mcdonald-budget-01 are
+// confirmed open (no auth) on budgetLines, same posture FB's RTDB path
+// already relies on, so a direct client read carries no new exposure.
+//
+// Duplicates FB's `_config` literal on purpose (same values) rather than
+// reaching into FB's closure — keeps this module self-contained, the same
+// pattern STAGED/REVIEW/WAR ROOM already use for their own Firebase access.
+//
+// Matching rule: a live `budgetLines` doc is matched to a BILLS entry by
+// `uid` (shape 1 — a real posted T1 transaction; TEMP_UNIQUE_ID in Firestore
+// equals BILLS[i].uid when a real transaction was already matched at build
+// time) or by `sub` + `priority` + `week` (shapes 2/3/5/6). Shape 4 pools an
+// entire month into one doc with no week segment, so it matches by `sub` +
+// `priority` only and the paid flag applies to every week of that sub/
+// priority this month. Every match is checked against BUILD_YYYYMM first —
+// budgetLines is upsert-only and never deletes, so a prior month's doc for
+// the identical sub+priority+week slot is still in the collection; without
+// this guard it would collide (confirmed real: med_doctor_visits had 3
+// different priority codes in one week, auto_gas_wk2 collided across
+// months — see DESIGN doc Update #12).
+//
+// One-directional: only ever flips a bill from unpaid -> paid, never paid
+// -> unpaid. Firestore can confirm a payment the static build doesn't know
+// about yet; it never retracts one it already knows about. Every flip is
+// pushed through FB.scheduleWrite() — same call FB's own applyDrop()/
+// _applyDrop() already use — so it reaches every device exactly like a
+// manual drag would, no new sync channel. Any Firestore failure (offline,
+// SDK not loaded, etc.) is silent and best-effort: RTDB tap-sync and the
+// static BILLS.paid baked in at build time stay authoritative either way.
+var FS = (function(){
+  // EDITABLE (location 9): BUILD_YYYYMM — the month this build represents.
+  var BUILD_YYYYMM = '202611'; // e.g. '202611' for November 2026
+
+  // Same project config as FB above — see that block's own comment for why
+  // this is duplicated rather than shared.
+  var _config = {
+    apiKey:            "AIzaSyBT_eGObW-c9tBTpLqPovvSoN-Ieo-jGe8",
+    authDomain:        "mcdonald-budget-01.firebaseapp.com",
+    projectId:         "mcdonald-budget-01",
+    storageBucket:     "mcdonald-budget-01.firebasestorage.app",
+    messagingSenderId: "472291576800",
+    appId:             "1:472291576800:web:722f5e004b5e2ef5b83985",
+    databaseURL:       "https://mcdonald-budget-01-default-rtdb.firebaseio.com"
+  };
+
+  function _docYYYYMM(doc) {
+    // write_budgetlines_shapes123_v31.js writes `date` as a real Firestore
+    // Timestamp (timestampValue), not a plain string - the compat SDK hands
+    // it back as a Timestamp object with .toDate(), not something sliceable.
+    if (doc.date && typeof doc.date.toDate === 'function') {
+      var d = doc.date.toDate();
+      return String(d.getUTCFullYear()) + String(d.getUTCMonth() + 1).padStart(2, '0');
+    }
+    if (typeof doc.date === 'string' && doc.date.length >= 7) return doc.date.slice(0,4) + doc.date.slice(5,7);
+    var m = /__(\d{6})__/.exec(doc.id || '');
+    return m ? m[1] : null;
+  }
+
+  function _matchBills(doc) {
+    if (_docYYYYMM(doc) !== BUILD_YYYYMM) return [];
+    if (doc.shape === 1) {
+      var byUid = BILLS.filter(function(b){ return doc.tempUniqueId && b.uid === doc.tempUniqueId; });
+      if (byUid.length) return byUid;
+    }
+    return BILLS.filter(function(b){
+      return b.sub === doc.sub && b.priority === doc.priority &&
+             (doc.shape === 4 ? true : b.week === doc.week);
+    });
+  }
+
+  function _isPaidDoc(doc) {
+    return doc.shape === 1 ? true : (doc.tag === 'income_0_PAID');
+  }
+
+  function _applyDoc(doc) {
+    if (!_isPaidDoc(doc)) return;
+    var changed = false;
+    _matchBills(doc).forEach(function(b){
+      if (!b.paid) { b.paid = true; changed = true; }
+    });
+    if (changed) {
+      draw();
+      if (typeof FB !== 'undefined') FB.scheduleWrite();
+    }
+  }
+
+  function init() {
+    try {
+      if (typeof firebase === 'undefined' || !firebase.app || !firebase.firestore) return;
+      var app = firebase.apps.length ? firebase.app() : firebase.initializeApp(_config);
+      var fsDb = firebase.firestore(app);
+      fsDb.collection('budgetLines').onSnapshot(function(snap) {
+        snap.docChanges().forEach(function(change) {
+          if (change.type === 'removed') return; // budgetLines never deletes; ignore defensively
+          var doc = change.doc.data();
+          doc.id = change.doc.id;
+          _applyDoc(doc);
+        });
+      }, function(){ /* silent — best-effort read; RTDB/static stay authoritative on failure */ });
+    } catch(e) { /* best-effort; never block the page on this */ }
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    setTimeout(init, 150); // after FB's own setTimeout(init,100) — see FB's init ordering above
+  }
+
+  return {};
+})();
+// ── END FIRESTORE LIVE READ MODULE ────────────────────────────────────────────
 
 // ── USER SELECTOR ─────────────────────────────────────────────────────────────
 // LOCKED after template v7. Do not edit without template bump.
@@ -13730,7 +13877,11 @@ var ACCT_BALANCES = {
 <script>
 // ════════════════════════════════════════════════════════════════════
 // REVIEW NOTES MODULE (template v16)
-// Lists ACTUAL (T1) cards in WEEK_DATA whose cat_sub is 'uncategorized' (the sheet's '?').
+// Lists ACTUAL (T1) cards in WEEK_DATA whose cat_sub is 'uncategorized' (the sheet's '?')
+// OR 'random_amazon' (added 2026-12-08, Chris: Amazon purchases should also get run past
+// Inez before being treated as settled, even though they auto-categorize with high
+// confidence - so they land here for a note, same as a real '?', without losing their
+// random_amazon grouping in the budget totals/charts elsewhere in this dashboard).
 // Notes live ONLY in Firebase: budget/notes/{NOTES_MONTH_KEY}/{key}. Never written back to the
 // workbook, to BILLS, or to any other path. Keyed by the T1 transaction id so a note survives
 // rebuilds and re-categorisation. See spec section 19.
@@ -13738,7 +13889,7 @@ var ACCT_BALANCES = {
 (function() {
   'use strict';
   var NOTES_MONTH_KEY = 'nov_2026';   // EDITABLE (location 10): same value as MONTH_KEY, e.g. 'oct_2026'
-  var FLAG_SUB = 'uncategorized';
+  var FLAG_SUBS = ['uncategorized', 'random_amazon'];
 
   var notes = {};          // key -> { note, by, at, id, date, amount, merchant, week, acct }
   var items = [];          // flagged T1 cards, sorted
@@ -13780,7 +13931,7 @@ var ACCT_BALANCES = {
     if (typeof WEEK_DATA === 'undefined' || !WEEK_DATA.weeks) return;
     Object.keys(WEEK_DATA.weeks).forEach(function(wk) {
       (WEEK_DATA.weeks[wk] || []).forEach(function(c) {
-        if (c.source === 'actual' && c.cat_sub === FLAG_SUB) items.push(c);
+        if (c.source === 'actual' && FLAG_SUBS.indexOf(c.cat_sub) !== -1) items.push(c);
       });
     });
     items.sort(function(a, b) { return (a.date || '') < (b.date || '') ? -1 : (a.date || '') > (b.date || '') ? 1 : String(a.id) < String(b.id) ? -1 : 1; });
