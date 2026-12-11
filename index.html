@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!--
-  Budget Bill Tracker Template v18
+  Budget Bill Tracker Template v19
   ════════════════════════════════
   Companion spec: Budget_Build_And_Workflow_Spec_v14_26_09_17.md
   Companion changelog: Budget_Session_Changelog_v9_26_09_17.md
@@ -35,6 +35,36 @@
   only once in the file, in its own standalone <script> tag).
 
   Template version history:
+    v19 — 2026-12-11 — Unpaid / Processing / Paid (3-column Bills layout).
+         New `tapped` flag on every bill (runtime-only, defaults false - the
+         static BILLS inject doesn't know about it; set once, up front, in
+         LOCKED MECHANICS, before FB/FS can apply any saved state). A card
+         now has 3 states: unpaid (`!paid && !tapped`), processing (`!paid
+         && tapped` — manually dragged in to mean "I sent this," Firestore
+         hasn't confirmed yet), paid (`paid` — either FS confirmed a real
+         transaction, or Chris/Inez manually override-dropped it on Paid for
+         a payment method bank-matching will never catch: check, cash, a
+         non-matching transfer). `applyDrop(billId, targetState, targetWeek)`
+         changed from a bare `targetPaid` boolean to one of 'unpaid' |
+         'processing' | 'paid' — touch bridge's `_applyDrop()` mirrors it
+         (SYNC INVARIANT, unchanged pattern). `FB`'s RTDB payload shape
+         changed from `changes[id] = paid` (boolean) to `changes[id] =
+         {paid, tapped}`; `_applyPayload()` still reads the old bare-boolean
+         shape too so an in-flight pre-v19 RTDB session isn't misread as
+         corrupt. `lanesHTML(bills, isPaid)` → `lanesHTML(bills, emptyLabel)`
+         — each of the 3 callers in `draw()` now passes its own empty-state
+         text directly. New `.col-processing` (amber, reusing `--syncing-c`
+         for "in flight" consistency with the sync badge), `.bill-card.
+         processing`, `.tag-processing`; `.cols` grid 1fr 1fr 1fr on normal
+         widths, stacked to 1fr (vertical) under 480px so cards keep full
+         width on phones. New `sumProcessing` summary stat and a
+         `week-money-col.processing-col` entry in each week's money row (both
+         always visible, same density as the existing Due/Paid/Remaining
+         row). `FS` (the Firestore live-read module from v18) is
+         unchanged — it only ever sets `paid`, never touches `tapped`, so a
+         Firestore-confirmed payment always lands in Paid regardless of
+         whether anyone tapped it first. No change to FS's matching logic,
+         week-scoping, or one-directional guarantee.
     v18 — 2026-12-11 — Firestore live read. New FIRESTORE LIVE READ MODULE
          (FS), added after the FIREBASE SYNC MODULE (FB), self-contained the
          same way STAGED/REVIEW/WAR ROOM already are. Read-only `onSnapshot`
@@ -206,7 +236,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Bills — November 2026</title>
-<!-- template v18 -->
+<!-- template v19 -->
 
 <!-- ═══════════════════════════════════════════════════════════════════════
      PWA — Progressive Web App install support (template v3)
@@ -278,6 +308,9 @@ if ('serviceWorker' in navigator) {
   --paid-bg:     #EDF4EE;
   --paid-ink:    #2A6030;
   --paid-strike: #8BBD93;
+  /* v19: PROCESSING column — same amber already used for "syncing..." (--syncing-c), so "in flight" reads consistently app-wide */
+  --processing-bg:  #FFF6DD;
+  --processing-ink: #7A6000;
 
   --auto-bg:     #EEEDFE;  --auto-ink:    #3C3489;
   --manual-bg:   #FEF3E0;  --manual-ink:  #7A4800;
@@ -499,22 +532,32 @@ header {
 .week-money-col { font-size: 11px; color: var(--muted); text-align: right; line-height: 1.3; }
 .week-money-col strong { display: block; font-family: 'Courier New', monospace; color: var(--ink); font-size: 13px; }
 .week-money-col.income-col strong { color: var(--log-income-1); }
+.week-money-col.processing-col strong { color: var(--processing-ink); }
 .week-money-sep { width: 1px; background: var(--border); align-self: stretch; margin: 0 4px; }
 
 /* ── Columns ── */
-.cols { display: grid; grid-template-columns: 1fr 1fr; }
+/* v19: 3 columns (Unpaid / Processing / Paid) — see PROCESSING COLUMN comment in draw() */
+.cols { display: grid; grid-template-columns: 1fr 1fr 1fr; }
 .col { padding: 8px 10px 12px; min-height: 60px; }
-.col-unpaid { border-right: 1px solid var(--col-rule); }
+.col-unpaid, .col-processing { border-right: 1px solid var(--col-rule); }
 .col-hdr {
   font-size: 9px; font-family: 'Courier New', monospace;
   letter-spacing: 1.2px; color: var(--muted);
   padding-bottom: 5px; margin-bottom: 5px;
   border-bottom: 1px solid var(--col-rule);
 }
-.col-unpaid .col-hdr { color: #8A3A20; }
-.col-paid .col-hdr   { color: var(--paid-ink); }
+.col-unpaid .col-hdr      { color: #8A3A20; }
+.col-processing .col-hdr  { color: var(--processing-ink); }
+.col-paid .col-hdr        { color: var(--paid-ink); }
 .col.drag-over { background: rgba(40,100,50,0.06); outline: 2px dashed var(--paid-ink); outline-offset: -2px; }
-.col-unpaid.drag-over { background: rgba(150,60,20,0.05); outline-color: #8A3A20; }
+.col-unpaid.drag-over     { background: rgba(150,60,20,0.05); outline-color: #8A3A20; }
+.col-processing.drag-over { background: rgba(122,96,0,0.07); outline-color: var(--processing-ink); }
+
+/* v19: narrow phones stack the 3 columns instead of cramming them side by side */
+@media (max-width: 480px) {
+  .cols { grid-template-columns: 1fr; }
+  .col-unpaid, .col-processing { border-right: none; border-bottom: 1px solid var(--col-rule); }
+}
 
 /* ── Bill cards ── */
 .bill-card {
@@ -527,6 +570,7 @@ header {
 }
 .bill-card:active { cursor: grabbing; }
 .bill-card.paid { background: var(--paid-bg); border-color: #C0D9C4; }
+.bill-card.processing { background: var(--processing-bg); border-color: #E8D9A0; }
 .bill-card.dragging { opacity: 0.35; }
 
 .card-left { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
@@ -545,6 +589,7 @@ header {
 .tag-MED      { background: var(--med-bg);    color: var(--med-ink); }
 .tag-RANDOM   { background: var(--other-bg);  color: var(--other-ink); }
 .tag-late     { background: var(--late-bg);   color: var(--late-ink); }
+.tag-processing { background: var(--processing-bg); color: var(--processing-ink); }
 
 .card-right { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; flex-shrink: 0; }
 .card-amount { font-size: 13px; font-family: 'Courier New', monospace; font-weight: bold; white-space: nowrap; }
@@ -1388,6 +1433,7 @@ header {
       <span class="summary-row-label">Bills</span>
       <div class="sum-item">Total <strong id="sumTotal">—</strong></div>
       <div class="sum-item">Paid <strong id="sumPaid">—</strong></div>
+      <div class="sum-item">Processing <strong id="sumProcessing">—</strong></div>
       <div class="sum-item">Remaining <strong id="sumLeft">—</strong></div>
       <div class="sum-item">Progress <strong id="sumCount">—</strong></div>
     </div>
@@ -3747,6 +3793,12 @@ var WEEKS = [
 // Template v1 · Budget Bill Tracker
 // ════════════════════════════════════════════════════════════════════════════
 
+// v19: `tapped` (Unpaid/Processing/Paid, see PROCESSING COLUMN below) is a
+// runtime-only flag, same as `paid` already partly is — the static BILLS
+// inject has no idea it exists yet. Must run before FB/FS apply any saved
+// state, so it sits here, first, ahead of every other LOCKED function.
+BILLS.forEach(function(b){ if (typeof b.tapped === 'undefined') b.tapped = false; });
+
 // ── Helpers ──
 function fmt(n) {
   return '$' + n.toLocaleString('en-US', { minimumFractionDigits:2, maximumFractionDigits:2 });
@@ -3891,8 +3943,15 @@ function draw() {
     });
     if (!wBills.length || !activeWeeks[wk.key]) return;
 
-    var unpaid = wBills.filter(function(b){ return !b.paid; });
-    var paid   = wBills.filter(function(b){ return  b.paid; });
+    // v19: PROCESSING COLUMN — a bill the user manually marked "I sent this"
+    // (dragged into the middle column) but Firestore hasn't confirmed yet
+    // (b.paid still false). Distinct from unpaid (nothing done) and paid
+    // (Firestore-confirmed, or manually overridden to Paid for a payment
+    // method bank-matching will never catch - check, cash, a non-matching
+    // transfer). See DESIGN doc's 3-column update for the full reasoning.
+    var unpaid     = wBills.filter(function(b){ return !b.paid && !b.tapped; });
+    var processing = wBills.filter(function(b){ return !b.paid &&  b.tapped; });
+    var paid       = wBills.filter(function(b){ return  b.paid; });
 
     html += "<div class=\"week-section\">";
     var wExpense = wBills.filter(function(b){ return !b.is_income && !isContingent(b); });
@@ -3900,6 +3959,7 @@ function draw() {
     var wMedIn   = wBills.filter(function(b){ return  b.is_income && isContingent(b); }).reduce(function(s,b){ return s + b.amount; }, 0);
     var wMedOut  = wBills.filter(function(b){ return !b.is_income && isContingent(b); }).reduce(function(s,b){ return s + b.amount; }, 0);
     var wDue     = wExpense.reduce(function(s,b){ return s + b.amount; }, 0);
+    var wProcExp = wExpense.filter(function(b){ return !b.paid && b.tapped; }).reduce(function(s,b){ return s + b.amount; }, 0);
     var wPaidExp = wExpense.filter(function(b){ return b.paid; }).reduce(function(s,b){ return s + b.amount; }, 0);
     var wRcvd    = wIncome.filter(function(b){ return b.paid; }).reduce(function(s,b){ return s + b.amount; }, 0);
     var wPndg    = wIncome.filter(function(b){ return !b.paid; }).reduce(function(s,b){ return s + b.amount; }, 0);
@@ -3909,6 +3969,9 @@ function draw() {
     html += "<div class=\"week-dates\">" + wk.dates + "</div></div>";
     html += "<div class=\"week-money\">";
     html += "<div class=\"week-money-col\">Due<strong>" + fmt(wDue) + "</strong></div>";
+    if (wProcExp > 0) {
+      html += "<div class=\"week-money-col processing-col\">Processing<strong>" + fmt(wProcExp) + "</strong></div>";
+    }
     html += "<div class=\"week-money-col\">Paid<strong>" + fmt(wPaidExp) + "</strong></div>";
     if (hasIncome) {
       html += "<div class=\"week-money-sep\"></div>";
@@ -3927,11 +3990,15 @@ function draw() {
     html += "<div class=\"cols\">";
     html += "<div class=\"col col-unpaid\" data-drop=\"unpaid\" data-week=\"" + wk.key + "\">";
     html += "<div class=\"col-hdr\">UNPAID</div>";
-    html += lanesHTML(unpaid, false);
+    html += lanesHTML(unpaid, "All clear");
+    html += "</div>";
+    html += "<div class=\"col col-processing\" data-drop=\"processing\" data-week=\"" + wk.key + "\">";
+    html += "<div class=\"col-hdr\">PROCESSING</div>";
+    html += lanesHTML(processing, "Nothing pending");
     html += "</div>";
     html += "<div class=\"col col-paid\" data-drop=\"paid\" data-week=\"" + wk.key + "\">";
     html += "<div class=\"col-hdr\">PAID</div>";
-    html += lanesHTML(paid, true);
+    html += lanesHTML(paid, "Nothing yet");
     html += "</div>";
     html += "</div></div>";
   });
@@ -3951,9 +4018,11 @@ function cardTag(b) {
   return "manual";
 }
 
-function lanesHTML(bills, isPaid) {
+// v19: emptyLabel replaces the old isPaid boolean now that there are three
+// lanes, not two - each caller in draw() passes its own exact empty-state text.
+function lanesHTML(bills, emptyLabel) {
   if (!bills.length) {
-    return "<div class=\"card-empty\">" + (isPaid ? "Nothing yet" : "All clear") + "</div>";
+    return "<div class=\"card-empty\">" + emptyLabel + "</div>";
   }
   // Group by logistics → priority
   var grouped = {};
@@ -3991,8 +4060,12 @@ function lanesHTML(bills, isPaid) {
 function cardHTML(b) {
   var shade = PRIORITY_SHADES[b.logistics] ? (PRIORITY_SHADES[b.logistics][b.priority] || 1) : 1;
   var paidCls = b.paid ? " paid" : "";
+  // v19: PROCESSING — manually marked "sent", not yet Firestore-confirmed.
+  var isProcessing = !b.paid && !!b.tapped;
+  if (isProcessing) paidCls += " processing";
   if (isContingent(b)) paidCls += " contingent";
   var medTag = (b.tier === "contingent") ? "<span class=\"tag tag-med\">MED</span>" : "";
+  var procTag = isProcessing ? "<span class=\"tag tag-processing\">processing</span>" : "";
   var lateTag = b.late ? "<span class=\"tag tag-late\">carryover</span>" : "";
   var dateStr = b.date ? "<span class=\"card-date\">" + b.date.slice(5).replace("-","/") + "</span>" : "";
   if (b.staged) {   // v17: staged entries are display-only (no drag, no data-id so the touch bridge ignores them)
@@ -4008,7 +4081,7 @@ function cardHTML(b) {
     + "<div class=\"card-left\"><div class=\"card-name\">" + b.name + "</div>"
     + "<div class=\"card-tags\">"
     + "<span class=\"tag tag-" + cardTag(b) + "\">" + cardTag(b) + "</span>"
-    + medTag + lateTag + dateStr
+    + medTag + procTag + lateTag + dateStr
     + "</div></div>"
     + "<div class=\"card-right\"><div class=\"card-amount\">" + fmt(b.amount) + "</div></div>"
     + "</div>";
@@ -4035,8 +4108,14 @@ function updateSummary() {
   var total    = expenses.reduce(function(s,b){ return s + b.amount; }, 0);
   var paidAmt  = expenses.filter(function(b){ return b.paid; }).reduce(function(s,b){ return s + b.amount; }, 0);
   var paidCnt  = expenses.filter(function(b){ return b.paid; }).length;
+  // v19: processing = manually marked "sent", not yet Firestore-confirmed -
+  // still counts toward Remaining (not actually cleared yet), shown so
+  // Chris/Inez can see how much is in flight vs. truly untouched.
+  var procAmt  = expenses.filter(function(b){ return !b.paid && b.tapped; }).reduce(function(s,b){ return s + b.amount; }, 0);
   document.getElementById("sumTotal").textContent = fmt(total);
   document.getElementById("sumPaid").textContent  = fmt(paidAmt);
+  var procEl = document.getElementById("sumProcessing");
+  if (procEl) procEl.textContent = fmt(procAmt);
   document.getElementById("sumLeft").textContent  = fmt(total - paidAmt);
   document.getElementById("sumCount").textContent = paidCnt + " / " + expenses.length;
 
@@ -4057,12 +4136,19 @@ function updateSummary() {
 
 // ── Drop logic (shared by desktop and touch bridge) ──
 // SYNC INVARIANT: Any change here MUST also be applied to _applyDrop() in the touch bridge.
-function applyDrop(billId, targetPaid, targetWeek) {
+// v19: targetState is now one of 'unpaid' | 'processing' | 'paid' (was a
+// bare targetPaid boolean) - see PROCESSING COLUMN comment in draw() above.
+function applyDrop(billId, targetState, targetWeek) {
   var bill = billById(billId);
   if (!bill) return;
   if (bill.week !== targetWeek) return;  // week-scoped — cross-week drop is no-op
-  if (bill.paid === targetPaid) return;  // same state — no-op
-  bill.paid = targetPaid;
+  var curState = bill.paid ? 'paid' : (bill.tapped ? 'processing' : 'unpaid');
+  if (curState === targetState) return;  // same state — no-op
+  // Dropping on Paid is also the manual override for a payment method
+  // Firestore/bank-matching will never catch (check, cash, a non-matching
+  // transfer) - it would otherwise sit in Processing forever.
+  bill.paid   = (targetState === 'paid');
+  bill.tapped = (targetState === 'processing');
   draw();
   if (typeof FB !== 'undefined') FB.scheduleWrite();
 }
@@ -4089,10 +4175,10 @@ function wire() {
     });
     col.addEventListener('drop', function(e) {
       e.preventDefault(); col.classList.remove('drag-over');
-      var id    = e.dataTransfer.getData('text/plain');
-      var tPaid = col.dataset.drop === 'paid';
-      var tWeek = col.dataset.week;
-      applyDrop(id, tPaid, tWeek);
+      var id     = e.dataTransfer.getData('text/plain');
+      var tState = col.dataset.drop; // 'unpaid' | 'processing' | 'paid'
+      var tWeek  = col.dataset.week;
+      applyDrop(id, tState, tWeek);
     });
   });
 }
@@ -4125,9 +4211,11 @@ var FB = (function(){
     if (lbl)   lbl.textContent = label || state;
   }
 
+  // v19: payload shape changed from a bare boolean per bill to {paid,
+  // tapped} once the PROCESSING column needed its own synced flag.
   function _buildPayload() {
     var changes = {};
-    BILLS.forEach(function(b){ changes[b.id] = b.paid; });
+    BILLS.forEach(function(b){ changes[b.id] = { paid: b.paid, tapped: !!b.tapped }; });
     return { changes: changes, savedAt: new Date().toISOString() };
   }
 
@@ -4135,8 +4223,14 @@ var FB = (function(){
     if (!data || !data.changes) return;
     var changed = false;
     BILLS.forEach(function(b){
-      if (b.id in data.changes && b.paid !== data.changes[b.id]) {
-        b.paid = data.changes[b.id]; changed = true;
+      var c = data.changes[b.id];
+      if (c === undefined) return;
+      // Pre-v19 payloads stored a bare boolean (paid only) - read both shapes
+      // so an old RTDB session already in flight doesn't get misread as corrupt.
+      var newPaid   = (typeof c === 'boolean') ? c : !!c.paid;
+      var newTapped = (typeof c === 'boolean') ? false : !!c.tapped;
+      if (b.paid !== newPaid || !!b.tapped !== newTapped) {
+        b.paid = newPaid; b.tapped = newTapped; changed = true;
       }
     });
     if (changed) draw();
@@ -4365,9 +4459,9 @@ var FS = (function(){
     if (!dragging || !el) return;
     var col = el.closest ? el.closest('.col[data-drop]') : null;
     if (!col) return;
-    var tPaid = col.dataset.drop === 'paid';
+    var tState = col.dataset.drop; // 'unpaid' | 'processing' | 'paid'
     var tWeek = col.dataset.week;
-    applyDrop(dragging.billId, tPaid, tWeek);
+    applyDrop(dragging.billId, tState, tWeek);
   }
 
   function _cleanup() {
