@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!--
-  Budget Bill Tracker Template v21
+  Budget Bill Tracker Template v22
   ════════════════════════════════
   Companion spec: Budget_Build_And_Workflow_Spec_v14_26_09_17.md
   Companion changelog: Budget_Session_Changelog_v9_26_09_17.md
@@ -35,6 +35,54 @@
   only once in the file, in its own standalone <script> tag).
 
   Template version history:
+    v22 — 2026-12-11 — Auto-scroll while dragging (TOUCH-TO-DRAG BRIDGE).
+         The bridge had no way to scroll the page mid-drag, so a card could
+         never be dragged further than one screen's worth of distance by
+         touch - e.g. a Paid column running 1500+px tall (common - most
+         bills end up there) meant a card could never be dragged back up to
+         Unpaid on a real phone. Flagged, not fixed, in the v20/v21
+         changelog entries because the bridge was marked "LOCKED. Mirrors
+         dashboard_template_v8/v12 pattern exactly" - a cross-app contract,
+         not just this file's own convention. Chris: "push through whatever
+         change you need in order to address the bill dragging and having
+         no auto-scroll" - explicit, direct authorization to deviate from
+         that mirror for this one change, so it's built now.
+         New `_updateDragOver(x, y)` factors out the existing ghost-hide /
+         `elementFromPoint` / drag-over-highlight sequence (previously
+         inlined in both `touchmove` and `touchend`) so it can also run from
+         the new auto-scroll loop, without duplicating it a third time -
+         behaviorally identical to what was already there, just reusable.
+         New `_autoScrollStep()`: while a drag is in progress and the last
+         known touch position is within `AUTOSCROLL_EDGE` (60px) of the top
+         or bottom of the viewport, scrolls the page via `window.scrollBy`
+         every animation frame, at a speed that scales up to `AUTOSCROLL_MAX`
+         (14px/frame) the closer the touch is to the very edge, and zero
+         outside that zone - then re-runs `_updateDragOver` at the same
+         (unmoved) touch position so the drag-over highlight stays correct
+         as the page scrolls underneath the held finger, not just on the
+         next touchmove. Starts on the same touchmove that first crosses
+         `MOVE_THRESHOLD` (one `requestAnimationFrame` loop per drag, not
+         one per touchmove), stops in `_cleanup()` via `cancelAnimationFrame`
+         alongside everything else that already resets there. The ghost
+         element is `position: fixed` so it already tracks the finger
+         correctly through a scroll with no change needed. `_applyDrop()`
+         and the SYNC INVARIANT it's part of are untouched, byte-for-byte -
+         this only changes what happens between touchstart and touchend,
+         never the drop/state-mutation call itself.
+         Verified: the scroll-speed math as a standalone pure-function
+         reproduction (zero in the dead zone, correct sign and magnitude at
+         both edges, capped at ±`AUTOSCROLL_MAX`, checked at the exact
+         boundary pixels) - not against the live page, per this project's
+         standing rule against invoking a live page's real state-mutating
+         path for testing. Also confirmed the page loads with no new
+         console errors via the local preview server (only the pre-existing,
+         unrelated dev-server 404/connection-refused noise already present
+         before this change). Did not attempt an interactive touch-drag test
+         through the browser pane - the preview tooling's touch emulation
+         delivers clicks as mouse events, which this bridge's
+         `touchstart`/`touchmove`/`touchend` listeners don't fire on, so
+         that path isn't reachable from the tooling available in this
+         session; Chris should confirm on an actual phone.
     v21 — 2026-12-11 — Reversed v19's portrait stacking decision. Chris,
          testing v20 on a real phone: "still unable to see all of them on
          one screen. I have to flip over to landscape to make that happen."
@@ -4554,13 +4602,52 @@ var FS = (function(){
 // ── END USER SELECTOR ─────────────────────────────────────────────────────────
 
 // ── TOUCH-TO-DRAG BRIDGE ──────────────────────────────────────────────────────
-// LOCKED. Do not edit. Mirrors dashboard_template_v8/v12 pattern exactly.
+// Was "LOCKED. Mirrors dashboard_template_v8/v12 pattern exactly" through
+// v21. v22 (Chris: "push through whatever change you need" to fix no
+// auto-scroll) is an explicitly authorized, one-time deviation from that
+// mirror - see v22 changelog entry for why and what changed. Every other
+// part of this block (touchstart/touchmove/touchend/touchcancel wiring,
+// drop detection via elementFromPoint, the SYNC INVARIANT pairing with
+// applyDrop()) is untouched.
 // SYNC INVARIANT (permanent): _applyDrop() below must mirror applyDrop() above.
 // Any change to applyDrop() MUST also be applied here. See spec §6.2 and §16.4.
 (function(){
   var ghost = document.getElementById('touchGhost');
   var dragging = null, startX = 0, startY = 0, moved = false;
   var MOVE_THRESHOLD = 6;
+
+  // v22: auto-scroll while dragging near the top/bottom edge of the
+  // viewport. Without this, a card could never be dragged further than one
+  // screen's worth of distance by touch - e.g. a Paid column running
+  // 1500+px tall meant a card could never be dragged back up to Unpaid on
+  // a real phone, since there was no way to scroll the page mid-drag.
+  var AUTOSCROLL_EDGE = 60;   // px from the viewport edge that triggers scrolling
+  var AUTOSCROLL_MAX  = 14;   // max px scrolled per animation frame, right at the edge
+  var lastTouchX = 0, lastTouchY = 0, autoScrollRAF = null;
+
+  function _updateDragOver(x, y) {
+    ghost.style.display = 'none';
+    var el = document.elementFromPoint(x, y);
+    ghost.style.display = 'block';
+    document.querySelectorAll('.col.drag-over').forEach(function(c){ c.classList.remove('drag-over'); });
+    if (el) { var col = el.closest ? el.closest('.col[data-drop]') : null; if (col) col.classList.add('drag-over'); }
+    return el;
+  }
+
+  function _autoScrollStep() {
+    if (!dragging || !moved) { autoScrollRAF = null; return; }
+    var vh = window.innerHeight, speed = 0;
+    if (lastTouchY < AUTOSCROLL_EDGE) {
+      speed = -Math.ceil(((AUTOSCROLL_EDGE - lastTouchY) / AUTOSCROLL_EDGE) * AUTOSCROLL_MAX);
+    } else if (lastTouchY > vh - AUTOSCROLL_EDGE) {
+      speed = Math.ceil(((lastTouchY - (vh - AUTOSCROLL_EDGE)) / AUTOSCROLL_EDGE) * AUTOSCROLL_MAX);
+    }
+    if (speed !== 0) {
+      window.scrollBy(0, speed);
+      _updateDragOver(lastTouchX, lastTouchY);
+    }
+    autoScrollRAF = requestAnimationFrame(_autoScrollStep);
+  }
 
   function _applyDrop(el) {
     // SYNC INVARIANT — mirror of applyDrop() above
@@ -4580,6 +4667,7 @@ var FS = (function(){
     dragging = null; moved = false;
     ghost.style.display = 'none';
     document.querySelectorAll('.col.drag-over').forEach(function(c){ c.classList.remove('drag-over'); });
+    if (autoScrollRAF) { cancelAnimationFrame(autoScrollRAF); autoScrollRAF = null; }
   }
 
   document.addEventListener('touchstart', function(e) {
@@ -4595,6 +4683,7 @@ var FS = (function(){
     if (!dragging) return;
     var touch = e.touches[0];
     var dx = touch.clientX - startX, dy = touch.clientY - startY;
+    lastTouchX = touch.clientX; lastTouchY = touch.clientY;
     if (!moved && Math.sqrt(dx*dx + dy*dy) > MOVE_THRESHOLD) {
       moved = true;
       var src = document.querySelector('.bill-card[data-id="' + dragging.billId + '"]');
@@ -4604,14 +4693,11 @@ var FS = (function(){
         ghost.textContent = bill.name + ' ' + fmt(bill.amount);
         ghost.style.display = 'block';
       }
+      if (!autoScrollRAF) autoScrollRAF = requestAnimationFrame(_autoScrollStep);
     }
     if (moved) {
       ghost.style.left = touch.clientX + 'px'; ghost.style.top = touch.clientY + 'px';
-      ghost.style.display = 'none';
-      var el = document.elementFromPoint(touch.clientX, touch.clientY);
-      ghost.style.display = 'block';
-      document.querySelectorAll('.col.drag-over').forEach(function(c){ c.classList.remove('drag-over'); });
-      if (el) { var col = el.closest ? el.closest('.col[data-drop]') : null; if (col) col.classList.add('drag-over'); }
+      _updateDragOver(touch.clientX, touch.clientY);
     }
   }, { passive: true });
 
@@ -4619,9 +4705,7 @@ var FS = (function(){
     if (!dragging) return;
     if (moved) {
       var touch = e.changedTouches[0];
-      ghost.style.display = 'none';
-      var el = document.elementFromPoint(touch.clientX, touch.clientY);
-      ghost.style.display = 'block';
+      var el = _updateDragOver(touch.clientX, touch.clientY);
       _applyDrop(el);
       if (typeof FB !== 'undefined') FB.scheduleWrite();
     }
