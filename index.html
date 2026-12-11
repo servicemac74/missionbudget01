@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!--
-  Budget Bill Tracker Template v20
+  Budget Bill Tracker Template v21
   ════════════════════════════════
   Companion spec: Budget_Build_And_Workflow_Spec_v14_26_09_17.md
   Companion changelog: Budget_Session_Changelog_v9_26_09_17.md
@@ -35,6 +35,33 @@
   only once in the file, in its own standalone <script> tag).
 
   Template version history:
+    v21 — 2026-12-11 — Reversed v19's portrait stacking decision. Chris,
+         testing v20 on a real phone: "still unable to see all of them on
+         one screen. I have to flip over to landscape to make that happen."
+         v19 had deliberately stacked Unpaid/Processing/Paid into one
+         full-width list below 480px "so cards keep full width on phones" -
+         that traded away the entire point of the 3-column view (seeing all
+         three states at once) in exchange for readable cards, and Chris's
+         own use confirmed that was the wrong trade. Columns now stay side
+         by side at every width (`.cols` no longer collapses to `1fr` below
+         480px); `.col` gets `min-width: 0` (at every width, harmless where
+         there's already room) so a grid column can actually shrink to its
+         1fr share instead of refusing to go below its content's intrinsic
+         width - without it, forcing 3-up at phone width overflowed
+         horizontally instead of compressing (confirmed by prototyping the
+         naive version first: measured columns summing to 527px in a 390px
+         viewport). Below 480px, `.bill-card` switches from a horizontal
+         row (name+tags left, amount right) to a vertical stack (name on
+         top, allowed to wrap instead of ellipsis-truncating, amount
+         below), with `.col`, `.lane-hdr`, `.card-name`, `.card-amount`,
+         and `.tag` all sized down to fit a ~110-130px column. `.lane-hdr`'s
+         negative margin (used to bleed its color bar to the column's full
+         width) is re-tuned to match the smaller column padding at this
+         breakpoint - left at its old value it would have bled into the
+         next column over. The old `@media (max-width: 420px)` block (a few
+         px of extra shrinkage layered on top of the v19 stacked layout) is
+         removed - superseded by, and would have fought the cascade with,
+         the rules above.
     v20 — 2026-12-11 — Portrait mobile pass (Bills page). The sticky
          `<header>` used to contain the full stats block (Bills Total/Paid/
          Processing/Remaining/Progress, the Income row, the MED contingent
@@ -588,8 +615,13 @@ header {
 
 /* ── Columns ── */
 /* v19: 3 columns (Unpaid / Processing / Paid) — see PROCESSING COLUMN comment in draw() */
+/* v21: min-width: 0 so a grid column can actually shrink to its 1fr share
+   instead of refusing to go below its content's intrinsic width (that's
+   what was forcing portrait phones to overflow horizontally - see v21
+   changelog entry) - applies at every width, harmless where there's
+   already room. */
 .cols { display: grid; grid-template-columns: 1fr 1fr 1fr; }
-.col { padding: 8px 10px 12px; min-height: 60px; }
+.col { padding: 8px 10px 12px; min-height: 60px; min-width: 0; }
 .col-unpaid, .col-processing { border-right: 1px solid var(--col-rule); }
 .col-hdr {
   font-size: 9px; font-family: 'Courier New', monospace;
@@ -604,10 +636,24 @@ header {
 .col-unpaid.drag-over     { background: rgba(150,60,20,0.05); outline-color: #8A3A20; }
 .col-processing.drag-over { background: rgba(122,96,0,0.07); outline-color: var(--processing-ink); }
 
-/* v19: narrow phones stack the 3 columns instead of cramming them side by side */
+/* v21: v19 stacked the 3 columns into one full-width list below 480px so
+   cards kept full width on phones - Chris's own portrait testing found the
+   opposite problem: you could never see Unpaid/Processing/Paid at the same
+   time without flipping to landscape, which is the whole point of the
+   3-column view. Columns now stay side by side at every width; cards go
+   vertical (name above amount, name allowed to wrap instead of
+   ellipsis-truncating) and everything shrinks a size so ~110-130px columns
+   stay readable instead of overflowing. See v21 changelog entry for how
+   this was verified (prototyped live before committing to it, not guessed). */
 @media (max-width: 480px) {
-  .cols { grid-template-columns: 1fr; }
-  .col-unpaid, .col-processing { border-right: none; border-bottom: 1px solid var(--col-rule); }
+  .col { padding: 4px 4px 8px; }
+  .col-hdr { font-size: 7px; }
+  .lane-hdr { font-size: 7px; margin: 6px -4px 3px; padding: 3px 4px; white-space: normal; }
+  .bill-card { flex-direction: column; align-items: flex-start; padding: 5px 5px; }
+  .card-right { width: 100%; align-items: flex-start; }
+  .card-name { font-size: 10px; white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.2; }
+  .card-amount { font-size: 11px; }
+  .tag { font-size: 7px; padding: 1px 3px; }
 }
 
 /* v20: keep the title on one line on narrow phones so the sticky header
@@ -671,12 +717,10 @@ header {
   .bill-card { min-height: 52px; padding: 10px 9px; }
   .card-name { font-size: 13px; }
 }
-
-@media (max-width: 420px) {
-  .col { padding: 6px 7px 10px; }
-  .card-amount { font-size: 12px; }
-  .card-name { font-size: 11px; }
-}
+/* v21: the old 420px narrow-width overrides (slightly smaller padding/
+   fonts on top of the stacked single-column layout) are superseded by the
+   compact-3-up rules above - both touched the same properties at an
+   overlapping width and would otherwise fight over which wins the cascade. */
 
 /* ── User selector modal (template v4, retained v7) ── */
 /* Shown on first launch only. Persists choice to localStorage.budgetUser.  */
