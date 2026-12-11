@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!--
-  Budget Bill Tracker Template v19
+  Budget Bill Tracker Template v20
   ════════════════════════════════
   Companion spec: Budget_Build_And_Workflow_Spec_v14_26_09_17.md
   Companion changelog: Budget_Session_Changelog_v9_26_09_17.md
@@ -35,6 +35,46 @@
   only once in the file, in its own standalone <script> tag).
 
   Template version history:
+    v20 — 2026-12-11 — Portrait mobile pass (Bills page). The sticky
+         `<header>` used to contain the full stats block (Bills Total/Paid/
+         Processing/Remaining/Progress, the Income row, the MED contingent
+         row) - on a phone-width viewport that's 300+px pinned over the bill
+         list for the entire scroll, roughly half of a typical portrait
+         screen, gone for good since there was never a non-sticky instance
+         of it to scroll past. `.summary-bar` is now a sibling block right
+         after `</header>` (same markup and data bindings - `updateSummary()`
+         targets the same element IDs by getElementById, unaffected by where
+         in the DOM the parent div lives) and is no longer sticky - it
+         scrolls away normally once you move past it, exactly like any other
+         content. `<header>` itself still sticks at `top: 0` but now holds
+         only the title bar (hdr-top), ~52px tall. Also fixed a real,
+         pre-existing bug this surfaced: `.bills-week-bar` and
+         `.bills-filter-bar` were two independently `position: sticky`
+         elements each hand-tuned to a fixed `top` offset (44px / 78px) meant
+         to stack them back-to-back under the header - but a later, fuller
+         `.bills-filter-bar` rule (added across earlier versions) re-declared
+         `top: 44px`, which won the cascade and silently overrode the "bump
+         below week bar" fix, so the two bars actually rendered stacked on
+         top of each other once stuck. Both are now plain (non-sticky)
+         children of one new sticky wrapper, `.bills-topbar` (`top: 52px`,
+         matching the header's real height) - they simply stack in normal
+         flow inside it, so there is no more hand-tuned offset arithmetic to
+         drift out of sync. Verified at 375px (iPhone SE/12/13 portrait
+         width) and at 1024px desktop width via the local preview server
+         (missionbudget01-preview, port 8933): measured header/topbar/
+         week-bar/filter-bar boundingClientRects at both widths confirm
+         zero gap and zero overlap, and the 3-column Unpaid/Processing/Paid
+         grid (v19) still renders correctly at both. No JS logic touched -
+         this is HTML structure + CSS only; `node --check` on every inline
+         script passed clean. Not addressed in this pass, flagged to Chris
+         instead: touch-drag between the 3 columns has no auto-scroll, so
+         dragging a card past the bottom/top edge of the viewport (e.g. a
+         week whose Paid column runs 1500+px tall) isn't reachable by touch
+         alone on a real phone - fixing that means editing the TOUCH-TO-DRAG
+         BRIDGE, which is marked LOCKED and documented as mirroring the
+         dashboard_template_v8/v12 pattern exactly across other apps, so it
+         wasn't touched without Chris's explicit sign-off on that specific
+         change.
     v19 — 2026-12-11 — Unpaid / Processing / Paid (3-column Bills layout).
          New `tapped` flag on every bill (runtime-only, defaults false - the
          static BILLS inject doesn't know about it; set once, up front, in
@@ -340,6 +380,12 @@ body {
 }
 
 /* ── Header ── */
+/* v20: header now holds only the title bar (hdr-top) and stays sticky at
+   top:0. The stats block (.summary-bar) used to live inside this sticky
+   header too, which on a phone-width screen could pin 300+px of running
+   totals over the bill list for the entire scroll - it now scrolls away
+   normally like any other content, and only the compact title bar stays
+   pinned. See PORTRAIT MOBILE PASS changelog entry. */
 header {
   position: sticky; top: 0; z-index: 20;
   background: var(--paper);
@@ -366,7 +412,8 @@ header {
 .sync-badge[data-state="syncing"] #syncLabel { color: var(--syncing-c); }
 .sync-badge[data-state="offline"] #syncLabel { color: var(--offline-c); }
 
-.summary-bar { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; }
+/* v20: no longer nested in header's sticky box - own padding, scrolls normally */
+.summary-bar { display: flex; flex-direction: column; gap: 4px; padding: 10px 16px 12px; border-bottom: 1px solid var(--border); background: var(--paper); }
 .summary-row { display: flex; gap: 20px; flex-wrap: wrap; align-items: baseline; }
 .summary-row-label { font-size: 8px; font-family: 'Courier New', monospace; letter-spacing: 1px;
   text-transform: uppercase; color: var(--muted); margin-right: 2px; opacity: 0.7; }
@@ -410,11 +457,17 @@ header {
 }
 
 
+/* v20: week bar + filter bar no longer stick independently at hand-tuned
+   top offsets (that math drifted out of sync as the header grew and made
+   the two bars overlap) - their shared parent .bills-topbar is the one
+   sticky element now, so they just stack in normal flow inside it. */
+.bills-topbar { position: sticky; top: 52px; z-index: 11; background: var(--paper); }
+
 /* ── Week filter bar ── */
 .bills-week-bar {
   display: flex; gap: 6px; padding: 8px 16px 6px;
   border-bottom: 1px solid var(--border); flex-wrap: wrap;
-  background: var(--paper); position: sticky; top: 44px; z-index: 11;
+  background: var(--paper);
 }
 .week-filter-btn {
   font-family: 'Courier New', monospace; font-size: 9px; letter-spacing: 0.8px;
@@ -423,14 +476,12 @@ header {
   cursor: pointer; color: var(--muted); white-space: nowrap;
 }
 .week-filter-btn.active { color: var(--ink); border-color: var(--ink); font-weight: bold; background: var(--paper); }
-/* Bump logistics bar below week bar */
-.bills-filter-bar { top: 78px; }
 
 /* ── Filter bar ── */
 .bills-filter-bar {
   display: flex; gap: 6px; padding: 10px 16px 8px;
   border-bottom: 1px solid var(--border); flex-wrap: wrap;
-  background: var(--paper); position: sticky; top: 44px; z-index: 10;
+  background: var(--paper);
 }
 .filter-btn {
   font-family: 'Courier New', monospace; font-size: 9px; letter-spacing: 0.8px;
@@ -557,6 +608,14 @@ header {
 @media (max-width: 480px) {
   .cols { grid-template-columns: 1fr; }
   .col-unpaid, .col-processing { border-right: none; border-bottom: 1px solid var(--col-rule); }
+}
+
+/* v20: keep the title on one line on narrow phones so the sticky header
+   stays the fixed ~52px .bills-topbar's top offset assumes - at 20px it
+   wraps to 2 lines below ~340px and silently grows the sticky header,
+   which pushes it under the (higher z-index) header by the wrapped amount. */
+@media (max-width: 360px) {
+  .hdr-title { font-size: 18px; }
 }
 
 /* ── Bill cards ── */
@@ -1428,29 +1487,29 @@ header {
       <span id="syncLabel">offline</span>
     </span>
   </div>
-  <div class="summary-bar">
-    <div class="summary-row">
-      <span class="summary-row-label">Bills</span>
-      <div class="sum-item">Total <strong id="sumTotal">—</strong></div>
-      <div class="sum-item">Paid <strong id="sumPaid">—</strong></div>
-      <div class="sum-item">Processing <strong id="sumProcessing">—</strong></div>
-      <div class="sum-item">Remaining <strong id="sumLeft">—</strong></div>
-      <div class="sum-item">Progress <strong id="sumCount">—</strong></div>
-    </div>
-    <div class="summary-row" id="incomeRow" style="display:none">
-      <span class="summary-row-label" style="color:var(--log-income-1)">Income</span>
-      <div class="sum-item">Expected <strong id="sumIncExp">—</strong></div>
-      <div class="sum-item">Received <strong id="sumIncRcv">—</strong></div>
-      <div class="sum-item">Pending <strong id="sumIncPnd">—</strong></div>
-    </div>
-    <div class="summary-row" id="contRow" style="display:none">
-      <span class="summary-row-label med">MED · not counted above</span>
-      <div class="sum-item">Income if lands <strong id="sumContInc">—</strong></div>
-      <div class="sum-item">Expenses if incurred <strong id="sumContExp">—</strong></div>
-      <div class="sum-item">Net if all land <strong id="sumContNet">—</strong></div>
-    </div>
-  </div>
 </header>
+<div class="summary-bar">
+  <div class="summary-row">
+    <span class="summary-row-label">Bills</span>
+    <div class="sum-item">Total <strong id="sumTotal">—</strong></div>
+    <div class="sum-item">Paid <strong id="sumPaid">—</strong></div>
+    <div class="sum-item">Processing <strong id="sumProcessing">—</strong></div>
+    <div class="sum-item">Remaining <strong id="sumLeft">—</strong></div>
+    <div class="sum-item">Progress <strong id="sumCount">—</strong></div>
+  </div>
+  <div class="summary-row" id="incomeRow" style="display:none">
+    <span class="summary-row-label" style="color:var(--log-income-1)">Income</span>
+    <div class="sum-item">Expected <strong id="sumIncExp">—</strong></div>
+    <div class="sum-item">Received <strong id="sumIncRcv">—</strong></div>
+    <div class="sum-item">Pending <strong id="sumIncPnd">—</strong></div>
+  </div>
+  <div class="summary-row" id="contRow" style="display:none">
+    <span class="summary-row-label med">MED · not counted above</span>
+    <div class="sum-item">Income if lands <strong id="sumContInc">—</strong></div>
+    <div class="sum-item">Expenses if incurred <strong id="sumContExp">—</strong></div>
+    <div class="sum-item">Net if all land <strong id="sumContNet">—</strong></div>
+  </div>
+</div>
 
 <script>
 // ════════════════════════════════════════════════════════════════════
@@ -1713,10 +1772,15 @@ var STG = (function() {
 </script>
 
 <div class="budget-page on" id="page-b">
+<!-- v20: week bar + filter bar share one sticky wrapper so they stack with
+     no manual top-offset math (that previously drifted out of sync and made
+     the two bars overlap on narrow screens) -->
+<div class="bills-topbar" id="billsTopBar">
 <!-- ── Bills week filter bar (template v12) ── -->
 <div class="bills-week-bar" id="billsWeekBar"></div>
 <!-- ── Bills logistics filter bar (template v12) ── -->
 <div class="bills-filter-bar" id="billsFilterBar"></div>
+</div>
 <div data-stg-page="b"></div>
 
 <div id="app"></div></div>
