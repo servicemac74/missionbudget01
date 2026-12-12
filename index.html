@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!--
-  Budget Bill Tracker Template v22
+  Budget Bill Tracker Template v23
   ════════════════════════════════
   Companion spec: Budget_Build_And_Workflow_Spec_v14_26_09_17.md
   Companion changelog: Budget_Session_Changelog_v9_26_09_17.md
@@ -13,7 +13,8 @@
     4. // [BEGIN INJECT REPORT]
   var RPT = {};  (documentation placeholder — real inject is the SECOND occurrence)
 // [END INJECT REPORT]
-    5. SESSION_KEY constant — update to budget/bills/{month_key}
+    5. SESSION_KEY constant — update to {month_key} (Firestore doc id under
+       billInteractionState/)
     6. Header title text node inside hdr-title div
     7. _config block — Firebase project credentials
     8. WEEK_DATA / CAT_MAP / ACCT_BALANCES in [BEGIN INJECT WEEK_DATA] block
@@ -35,6 +36,30 @@
   only once in the file, in its own standalone <script> tag).
 
   Template version history:
+    v23 — 2026-12-12 — Bill interaction state (tap/drag/paid/processing)
+         moved off Realtime Database onto a dedicated Firestore collection,
+         `billInteractionState`, per Chris's explicit request to take these
+         writes off RTDB. New collection kept fully separate from
+         `budgetLines`/`budgetBaseline` (owned exclusively by the Excel
+         pipeline's backup-first, upsert-only writer) so the dashboard's
+         manual writes can never collide with that script's reconciliation
+         fields - same isolation RTDB's own budget/bills/{month} path
+         already gave it. FIREBASE SYNC MODULE (FB) rewritten to call
+         Firestore (collection/doc, .get()/.onSnapshot()) instead of RTDB
+         (ref, .once('value')/.on('value')) - payload shape, debounce, and
+         the staleness guard are a literal port, unchanged. Public interface
+         (scheduleWrite, reapplyCurrent) identical, so FS and every
+         applyDrop/_applyDrop call site needed zero changes. The live RTDB
+         payload at budget/bills/nov_2026_r6 was read and seeded into the
+         new Firestore doc verbatim before this shipped - 112/112 bills,
+         zero mismatches, confirmed by a field-by-field diff - so no
+         tapped/paid state was lost. RTDB itself is untouched and still live
+         for this app's other pages (Staged, Balances, Review); only this
+         one module moved. firestore.rules (budget-ingest-app repo) updated
+         and deployed with a new `billInteractionState`/`billInteractionState_test`
+         rule, same open-access posture as every other collection on this
+         project. See DESIGN - Firestore schema proposal for T1-T2-T3 budget
+         system - 26.12.06.md, update #17.
     v22 — 2026-12-11 — Auto-scroll while dragging (TOUCH-TO-DRAG BRIDGE).
          The bridge had no way to scroll the page mid-drag, so a card could
          never be dragged further than one screen's worth of distance by
@@ -4340,8 +4365,28 @@ function wire() {
 }
 
 // ── FIREBASE SYNC MODULE ──────────────────────────────────────────────────────
-// LOCKED. Session path (SESSION_KEY) is the only value edited per month.
+// LOCKED. Session key (SESSION_KEY) is the only value edited per month.
 // See spec §5 and Budget_Build_And_Workflow_Spec for full design notes.
+//
+// Rewritten v23 (2026-12-12): moved tap/drag/paid/processing writes off
+// Realtime Database onto a dedicated Firestore collection
+// (`billInteractionState`), per Chris's explicit request. Kept fully
+// separate from `budgetLines`/`budgetBaseline` - owned exclusively by the
+// Excel pipeline's backup-first, upsert-only writer
+// (write_budgetlines_shapes123_v31.js) - so this module's writes can never
+// collide with that script's reconciliation fields, same isolation RTDB's
+// own budget/bills/{month} path already gave it, just on Firestore instead.
+// Payload shape, debounce, and the staleness guard
+// (remote.savedAt <= _lastSavedAt) are a literal port, unchanged - only the
+// backend calls (collection/doc instead of ref, .get()/.onSnapshot() instead
+// of .once('value')/.on('value')) are new. Public interface (scheduleWrite,
+// reapplyCurrent) is identical, so every call site (applyDrop/_applyDrop,
+// FS below) needed zero changes. The live RTDB payload at
+// budget/bills/nov_2026_r6 was read directly and seeded into the new
+// Firestore doc verbatim before this shipped (112/112 bills, zero
+// mismatches, confirmed by a field-by-field diff) - no tapped/paid state
+// was lost in the cutover. RTDB itself is untouched and still live for this
+// app's other pages (Staged, Balances, Review) - only this module moved.
 var FB = (function(){
   // EDITABLE (location 6): update if Firebase project changes — see locked comment above
   var _config = {
@@ -4350,14 +4395,13 @@ var FB = (function(){
     projectId:         "mcdonald-budget-01",
     storageBucket:     "mcdonald-budget-01.firebasestorage.app",
     messagingSenderId: "472291576800",
-    appId:             "1:472291576800:web:722f5e004b5e2ef5b83985",
-    databaseURL:       "https://mcdonald-budget-01-default-rtdb.firebaseio.com"
+    appId:             "1:472291576800:web:722f5e004b5e2ef5b83985"
   };
 
-  // EDITABLE PER MONTH: update to budget/bills/{month_key}
-  var SESSION_KEY = 'budget/bills/nov_2026_r6'; // EDITABLE: update to budget/bills/{month_key} // EDITABLE: update to budget/bills/{month_key}
+  // EDITABLE PER MONTH (location 5): Firestore doc id under billInteractionState/
+  var SESSION_KEY = 'nov_2026_r6'; // EDITABLE: update to {month_key} each rebuild
 
-  var _db = null, _sessionRef = null, _writeTimer = null;
+  var _db = null, _sessionRef = null, _writeTimer = null, _unsubscribe = null;
   var _lastSavedAt = null, _initialized = false, _listenerOn = false;
 
   function _setStatus(state, label) {
@@ -4382,7 +4426,7 @@ var FB = (function(){
       var c = data.changes[b.id];
       if (c === undefined) return;
       // Pre-v19 payloads stored a bare boolean (paid only) - read both shapes
-      // so an old RTDB session already in flight doesn't get misread as corrupt.
+      // so an old session already in flight doesn't get misread as corrupt.
       var newPaid   = (typeof c === 'boolean') ? c : !!c.paid;
       var newTapped = (typeof c === 'boolean') ? false : !!c.tapped;
       if (b.paid !== newPaid || !!b.tapped !== newTapped) {
@@ -4412,19 +4456,19 @@ var FB = (function(){
     try {
       if (typeof firebase === 'undefined' || !firebase.app) { _setStatus('offline', 'offline'); return; }
       var app = firebase.apps.length ? firebase.app() : firebase.initializeApp(_config);
-      _db = firebase.database(app);
-      _sessionRef = _db.ref(SESSION_KEY);
+      _db = firebase.firestore(app);
+      _sessionRef = _db.collection('billInteractionState').doc(SESSION_KEY);
       _initialized = true;
       _setStatus('syncing', 'loading...');
-      _sessionRef.once('value')
+      _sessionRef.get()
         .then(function(snap) {
-          var data = snap.val();
+          var data = snap.exists ? snap.data() : null;
           if (data && data.savedAt) { _lastSavedAt = data.savedAt; _applyPayload(data); }
           _setStatus('synced', 'synced');
           if (!_listenerOn) {
             _listenerOn = true;
-            _sessionRef.on('value', function(snap2) {
-              var remote = snap2.val();
+            _unsubscribe = _sessionRef.onSnapshot(function(snap2) {
+              var remote = snap2.exists ? snap2.data() : null;
               if (!remote || !remote.savedAt) return;
               if (_lastSavedAt && remote.savedAt <= _lastSavedAt) return;
               _lastSavedAt = remote.savedAt;
@@ -4438,16 +4482,17 @@ var FB = (function(){
     } catch(e) { _setStatus('offline', 'offline'); }
   }
 
-  // Added v19 (2026-12-12): re-applies whatever RTDB already has onto the
-  // CURRENT BILLS array. Needed because FS (below) can now replace BILLS
-  // wholesale with a fresh live-built list well after this module's own
-  // one-time init() already read RTDB once — without this, a Firestore-
-  // triggered rebuild would silently drop any tapped (Processing) state a
-  // family member had already set on a bill before the rebuild happened.
+  // Added v19 (2026-12-12): re-applies whatever the interaction-state doc
+  // already has onto the CURRENT BILLS array. Needed because FS (below) can
+  // now replace BILLS wholesale with a fresh live-built list well after this
+  // module's own one-time init() already read it once — without this, a
+  // Firestore-triggered rebuild would silently drop any tapped (Processing)
+  // state a family member had already set on a bill before the rebuild
+  // happened.
   function reapplyCurrent() {
     if (!_sessionRef) return;
-    _sessionRef.once('value').then(function(snap) {
-      var data = snap.val();
+    _sessionRef.get().then(function(snap) {
+      var data = snap.exists ? snap.data() : null;
       if (data && data.savedAt) _applyPayload(data);
     });
   }
