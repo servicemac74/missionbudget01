@@ -4438,49 +4438,73 @@ var FB = (function(){
     } catch(e) { _setStatus('offline', 'offline'); }
   }
 
+  // Added v19 (2026-12-12): re-applies whatever RTDB already has onto the
+  // CURRENT BILLS array. Needed because FS (below) can now replace BILLS
+  // wholesale with a fresh live-built list well after this module's own
+  // one-time init() already read RTDB once — without this, a Firestore-
+  // triggered rebuild would silently drop any tapped (Processing) state a
+  // family member had already set on a bill before the rebuild happened.
+  function reapplyCurrent() {
+    if (!_sessionRef) return;
+    _sessionRef.once('value').then(function(snap) {
+      var data = snap.val();
+      if (data && data.savedAt) _applyPayload(data);
+    });
+  }
+
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', init);
   } else {
     setTimeout(init, 100);
   }
 
-  return { scheduleWrite: scheduleWrite };
+  return { scheduleWrite: scheduleWrite, reapplyCurrent: reapplyCurrent };
 })();
 // ── END FIREBASE SYNC MODULE ──────────────────────────────────────────────────
 
 // ── FIRESTORE LIVE READ MODULE ────────────────────────────────────────────────
-// LOCKED (template v18). Added 2026-12-11 — see DESIGN doc Updates #12/#13
-// (APP TEMPLATES/missionbudget01/DESIGN - Firestore schema proposal...md).
-// Read-only. Never writes to Firestore — writes still only ever go to RTDB,
-// via FB above. Firestore security rules for mcdonald-budget-01 are
-// confirmed open (no auth) on budgetLines, same posture FB's RTDB path
-// already relies on, so a direct client read carries no new exposure.
+// LOCKED (template v19). Rewritten 2026-12-12 — see DESIGN doc Update #14
+// and PROJECT_STATUS.md 2026-12-12 (Chris: "the data tables rely on the
+// Excel workbook. The dash relies on the database.").
 //
-// Duplicates FB's `_config` literal on purpose (same values) rather than
-// reaching into FB's closure — keeps this module self-contained, the same
-// pattern STAGED/REVIEW/WAR ROOM already use for their own Firebase access.
+// v18 (2026-12-11) only confirmed paid status against the static BILLS
+// array. v19 goes further: BILLS itself (the bill list, amounts, due
+// dates) is now rebuilt from live Firestore `budgetLines` data on every
+// snapshot, once the live data passes a basic sanity check (below). The
+// static array build_budget_tracker.js injects becomes a page-load-only
+// fallback — what renders before Firestore answers, and what stays in
+// place if Firestore is unreachable or returns too little data. Scope:
+// this covers the Bills page only (list, amounts, due dates) — Weekly,
+// War Room, Staged and Review still run on their own existing data paths,
+// untouched here.
 //
-// Matching rule: a live `budgetLines` doc is matched to a BILLS entry by
-// `uid` (shape 1 — a real posted T1 transaction; TEMP_UNIQUE_ID in Firestore
-// equals BILLS[i].uid when a real transaction was already matched at build
-// time) or by `sub` + `priority` + `week` (shapes 2/3/5/6). Shape 4 pools an
-// entire month into one doc with no week segment, so it matches by `sub` +
-// `priority` only and the paid flag applies to every week of that sub/
-// priority this month. Every match is checked against BUILD_YYYYMM first —
-// budgetLines is upsert-only and never deletes, so a prior month's doc for
-// the identical sub+priority+week slot is still in the collection; without
-// this guard it would collide (confirmed real: med_doctor_visits had 3
-// different priority codes in one week, auto_gas_wk2 collided across
-// months — see DESIGN doc Update #12).
+// Still read-only: this module never writes to Firestore. Writes still
+// only ever go to RTDB, via FB above — once BILLS is rebuilt, FB's own
+// _buildPayload()/scheduleWrite() pick it up exactly like any other BILLS
+// change (a drag, a tap). FB.reapplyCurrent() runs right after a rebuild
+// so any already-synced tapped/paid state re-applies to the fresh list.
 //
-// One-directional: only ever flips a bill from unpaid -> paid, never paid
-// -> unpaid. Firestore can confirm a payment the static build doesn't know
-// about yet; it never retracts one it already knows about. Every flip is
-// pushed through FB.scheduleWrite() — same call FB's own applyDrop()/
-// _applyDrop() already use — so it reaches every device exactly like a
-// manual drag would, no new sync channel. Any Firestore failure (offline,
-// SDK not loaded, etc.) is silent and best-effort: RTDB tap-sync and the
-// static BILLS.paid baked in at build time stay authoritative either way.
+// Bill-ID continuity: a budgetLines doc's own composite key (e.g.
+// `bill-110326_211`, `envelope-util_gas__01_priority_duedate__202611__wk3`)
+// is used directly as the bill's `id`. Unlike the static build's
+// sequential per-sub ids, these are deterministic from sub/priority/week/
+// month alone, so they don't drift build to build and need no "ID
+// STABILIZATION" pass. The one-time risk on first cutover — a bill
+// already sitting `tapped` (Processing) in RTDB under an old-scheme id
+// would be orphaned — was checked directly against live RTDB on
+// 2026-12-12 before this shipped: zero bills were in Processing at that
+// moment, so nothing was lost. Going forward there's no more drift to lose.
+//
+// Shape 1 (posted, from T1) and unpaid Shape 6 (scheduled, from T2, not
+// yet posted) together cover every due-date bill without double-counting:
+// every Shape 6 doc already flipped to income_0_PAID has a Shape 1
+// counterpart by construction (confirmed empirically against live data,
+// 2026-12-12: 34/34 paid Shape 6 docs matched a Shape 1 doc), so paid
+// Shape 6 docs are excluded here rather than merged in.
+//
+// Firestore security rules for mcdonald-budget-01 are confirmed open (no
+// auth) on budgetLines, same posture FB's RTDB path already relies on, so
+// a direct client read carries no new exposure.
 var FS = (function(){
   // EDITABLE (location 9): BUILD_YYYYMM — the month this build represents.
   var BUILD_YYYYMM = '202611'; // e.g. '202611' for November 2026
@@ -4497,6 +4521,69 @@ var FS = (function(){
     databaseURL:       "https://mcdonald-budget-01-default-rtdb.firebaseio.com"
   };
 
+  // Ported from build/build_budget_tracker.js so a live-built bill looks
+  // identical to one baked in at build time — see that script for the
+  // original source of these tables.
+  var EXCL_SUBS = { logistics_balancecheck: 1, xxfilter_out_atypicalexpense: 1, entertainment_phoneapppurchases_DUPLICATE_RETIRED: 1 };
+  var CATTAG = { BUSINESS_HAMLY: 'BUSINESS', BUSINESS_RE: 'BUSINESS', CREDIT: 'DEBT', DEBT: 'DEBT', UTIL: 'UTIL', ENTERTAINMENT: 'ENT', MED: 'MED', RANDOM: 'RANDOM', INCOME: 'INCOME' };
+  var VENDORS = [
+    ['ANTHROPIC', 'Claude (Anthropic)'], ['HIGGSFIELD', 'Higgsfield AI'], ['LINODE', 'Linode'],
+    ['LALAL', 'Lalal.ai'], ['SUNO', 'Suno'], ['OPENAI', 'ChatGPT (OpenAI)'], ['OBSIDIAN', 'Obsidian'],
+    ['MIDJOURNEY', 'Midjourney'], ['GODADDY', 'GoDaddy Domain'], ['SIGNALWIRE', 'SignalWire'],
+    ['TWILIO', 'Twilio'], ['WISPR', 'Wispr Flow']
+  ];
+  var NAMES = {
+    business_realestate_supra: 'Supra (RE)', 'credit_payment_credit cards_chase_amazon': 'Chase Amazon Card',
+    debt_payment_credit_cards_cap1_inez: 'Cap One — Inez', debt_payment_delta_loan: 'Delta Loan',
+    debt_payment_lge_autoloan_2024chryslerpacifica: 'Pacifica Loan', debt_payment_paypal: 'PayPal Credit',
+    debt_payment_synchrony_auto_chris: 'Synchrony — Chris', debt_payment_synchrony_auto_chris_late: 'Synchrony — Chris (carry)',
+    debt_payment_synchrony_auto_inez: 'Synchrony — Inez', debt_payment_synchrony_auto_inez_late: 'Synchrony — Inez (carry)',
+    entertainment_birthday: 'Birthday', entertainment_datenight: 'Date Night', entertainment_familynight: 'Family Night',
+    entertainment_holiday: 'Holiday', entertainment_netflix: 'Netflix', entertainment_phoneapppurchases: 'App Subscriptions',
+    entertainment_plexpass: 'Plex Pass', giving_tithes: 'Tithes', 'income_from charlotte': 'From Charlotte',
+    'income_inez morning care': 'Inez Morning Care', income_onepath: 'OnePath Payroll', 'income_random income': 'Other Income',
+    income_realestate_closing: 'RE Closing', kids_enrichment: 'Kids Enrichment', kids_school_purchases: 'School Purchases',
+    med_YMCA: 'YMCA', random_fee_monthly_maintenance_fee: 'Bank Maint. Fee', 'random_not categorized_amazon': 'Amazon',
+    random_overdraftfee: 'Overdraft Fee', taxes_payment_annual_federal_2024: 'Federal Taxes 2024', uncategorized: 'Uncategorized',
+    'util_country-fi_autoinsurance': 'Auto Insurance', 'util_country-fi_autoinsurance_late': 'Auto Insurance (carry)',
+    'util_country-fi_homeinsurance': 'Home Insurance', util_gas: 'Gas Utility', util_HVAC: 'HVAC', util_phone: 'Phone',
+    util_placeholder_insurance2023: 'Life Insurance', util_power_Grandview: 'Power — Grandview',
+    util_power_Grandview_late: 'Power — Grandview (carry)', util_softwareexpenses_office365: 'Office 365',
+    util_trashtaxi: 'Trash Taxi', util_water: 'Water', util_zander: 'Zander Insurance',
+    util_lifeinsurance_chris: 'Chris Life Insurance', util_lifeinsurance_inez: 'Inez Life Insurance'
+  };
+  for (var _n = 1; _n <= 5; _n++) {
+    NAMES['auto_gas_wk' + _n] = 'Gas — Wk' + _n;
+    NAMES['food_groceries_wk' + _n] = 'Groceries — Wk' + _n;
+  }
+
+  function subOf(d) { var v = String(d.sub || '').trim(); return (v === '?' || v === '??') ? 'uncategorized' : v; }
+  function mainOf(d) { var v = String(d.main || '').trim(); return (v === '?' || v === '??') ? 'UNCATEGORIZED' : v; }
+  function display(sub, origDesc) {
+    var mo = String(origDesc || '').toUpperCase();
+    if (sub === 'business_hamly_vendors') {
+      for (var i = 0; i < VENDORS.length; i++) if (mo.indexOf(VENDORS[i][0]) !== -1) return VENDORS[i][1];
+      return 'Business Vendor';
+    }
+    if (sub === 'util_placeholder_insurance2023') {
+      if (mo.indexOf('UNITED OF OMAHA') !== -1) return 'Chris Life Insurance';
+      if (mo.indexOf('INEZ LIFE INSURANCE') !== -1) return 'Inez Life Insurance';
+      return 'Life Insurance';
+    }
+    if (sub in NAMES) return NAMES[sub];
+    return sub;
+  }
+  function typeOf(purchaseId2) {
+    var p2 = String(purchaseId2 || '').trim();
+    if (p2 === 'automated' || p2 === 'auto') return 'automated';
+    if (p2 === 'weekly') return 'weekly';
+    // FIX (2026-12-12): build_budget_tracker.js's own type-derivation never
+    // had a branch for 'income' and silently fell through to 'manual' —
+    // not replicating that gap here; see PROJECT_STATUS.md 2026-12-12.
+    if (p2 === 'income') return 'income';
+    return 'manual';
+  }
+
   function _docYYYYMM(doc) {
     // write_budgetlines_shapes123_v31.js writes `date` as a real Firestore
     // Timestamp (timestampValue), not a plain string - the compat SDK hands
@@ -4506,36 +4593,74 @@ var FS = (function(){
       return String(d.getUTCFullYear()) + String(d.getUTCMonth() + 1).padStart(2, '0');
     }
     if (typeof doc.date === 'string' && doc.date.length >= 7) return doc.date.slice(0,4) + doc.date.slice(5,7);
-    var m = /__(\d{6})__/.exec(doc.id || '');
+    // FIX (2026-12-12): the original (__(\d{6})__ , both sides required)
+    // missed every Shape 4 "ceiling/remaining" doc - its id ends right at
+    // the month (no trailing __), and its `date` field is null (only the
+    // paired __spent doc carries a real date) - confirmed against live
+    // data: silently dropped giving_tithes ($500) and med_doctor_visits'
+    // unpaid ceiling line ($179) entirely. Month can now end the string.
+    var m = /__(\d{6})(?:__|$)/.exec(doc.id || '');
     return m ? m[1] : null;
   }
-
-  function _matchBills(doc) {
-    if (_docYYYYMM(doc) !== BUILD_YYYYMM) return [];
-    if (doc.shape === 1) {
-      var byUid = BILLS.filter(function(b){ return doc.tempUniqueId && b.uid === doc.tempUniqueId; });
-      if (byUid.length) return byUid;
-    }
-    return BILLS.filter(function(b){
-      return b.sub === doc.sub && b.priority === doc.priority &&
-             (doc.shape === 4 ? true : b.week === doc.week);
-    });
+  function _isoDate(doc) {
+    if (doc.date && typeof doc.date.toDate === 'function') return doc.date.toDate().toISOString().slice(0, 10);
+    return null;
   }
 
-  function _isPaidDoc(doc) {
-    return doc.shape === 1 ? true : (doc.tag === 'income_0_PAID');
+  // Builds a BILLS-shaped array straight from a live budgetLines snapshot.
+  // Returns [] (or anything under the sanity floor the caller checks) if
+  // the month looks empty/wrong — caller treats that as "don't trust
+  // this," never as "zero bills this month."
+  function _buildLiveBills(allDocs) {
+    var inMonth = allDocs.filter(function(d){ return _docYYYYMM(d) === BUILD_YYYYMM; });
+    var shape1 = inMonth.filter(function(d){ return String(d.shape) === '1'; });
+    var shape6 = inMonth.filter(function(d){ return String(d.shape) === '6' && d.tag !== 'income_0_PAID'; });
+    var shape23 = inMonth.filter(function(d){ return ['2','3','4','5'].indexOf(String(d.shape)) !== -1; });
+
+    var bills = [];
+    [].concat(shape1, shape6, shape23).forEach(function(d) {
+      var sub = subOf(d);
+      if (!sub || EXCL_SUBS[sub]) return;
+      var logistics = String(d.logistics || '').trim(), main = mainOf(d);
+      var isIncome = logistics === 'INCOME';
+      if (!isIncome && (logistics === 'TRANSFERS' || ['INCOME','XXFILTER','TRANSFERS'].indexOf(main) !== -1)) return;
+      var debit = Number(d.debit) || 0, credit = Number(d.credit) || 0;
+      var amount = isIncome ? credit : debit;
+      if (amount <= 0) return;
+      var paid = String(d.shape) === '1' ? true : (d.tag === 'income_0_PAID');
+      var tag = String(d.tag || '').trim();
+      bills.push({
+        id: d.id, uid: d.tempUniqueId || d.id,
+        name: display(sub, d.origDescription || d.description),
+        sub: sub, week: d.week, logistics: logistics, priority: d.priority,
+        date: _isoDate(d),
+        amount: Math.round(amount * 100) / 100, paid: paid,
+        tier: tag === 'income_2_MED' ? 'contingent' : 'firm',
+        type: typeOf(d.purchaseId2), cat: CATTAG[main] || 'other',
+        late: sub.indexOf('_late') !== -1, is_income: isIncome,
+        merchant_desc: d.origDescription || d.description || '',
+        tapped: false
+      });
+    });
+    return bills;
   }
 
-  function _applyDoc(doc) {
-    if (!_isPaidDoc(doc)) return;
-    var changed = false;
-    _matchBills(doc).forEach(function(b){
-      if (!b.paid) { b.paid = true; changed = true; }
-    });
-    if (changed) {
-      draw();
-      if (typeof FB !== 'undefined') FB.scheduleWrite();
-    }
+  var _liveLoaded = false;
+  function isLiveLoaded() { return _liveLoaded; }
+
+  function _onSnapshot(snap) {
+    var docs = [];
+    snap.forEach(function(docSnap){ var d = docSnap.data(); d.id = docSnap.id; docs.push(d); });
+    var live = _buildLiveBills(docs);
+    // Sanity guard: refuse a near-empty result rather than wipe out a full
+    // bill list over a bad month-key or a partial read. The current BILLS
+    // count (static on first load, live thereafter) is the baseline floor.
+    if (live.length < Math.max(10, Math.floor(BILLS.length * 0.5))) return;
+    BILLS.length = 0;
+    live.forEach(function(b){ BILLS.push(b); });
+    _liveLoaded = true;
+    if (typeof FB !== 'undefined' && FB.reapplyCurrent) FB.reapplyCurrent();
+    draw();
   }
 
   function init() {
@@ -4543,14 +4668,8 @@ var FS = (function(){
       if (typeof firebase === 'undefined' || !firebase.app || !firebase.firestore) return;
       var app = firebase.apps.length ? firebase.app() : firebase.initializeApp(_config);
       var fsDb = firebase.firestore(app);
-      fsDb.collection('budgetLines').onSnapshot(function(snap) {
-        snap.docChanges().forEach(function(change) {
-          if (change.type === 'removed') return; // budgetLines never deletes; ignore defensively
-          var doc = change.doc.data();
-          doc.id = change.doc.id;
-          _applyDoc(doc);
-        });
-      }, function(){ /* silent — best-effort read; RTDB/static stay authoritative on failure */ });
+      fsDb.collection('budgetLines').onSnapshot(_onSnapshot,
+        function(){ /* silent — best-effort read; RTDB/static stay authoritative on failure */ });
     } catch(e) { /* best-effort; never block the page on this */ }
   }
 
@@ -4560,7 +4679,7 @@ var FS = (function(){
     setTimeout(init, 150); // after FB's own setTimeout(init,100) — see FB's init ordering above
   }
 
-  return {};
+  return { isLiveLoaded: isLiveLoaded };
 })();
 // ── END FIRESTORE LIVE READ MODULE ────────────────────────────────────────────
 
