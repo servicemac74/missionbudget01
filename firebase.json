@@ -12,5 +12,17 @@
         "*.local"
       ]
     }
-  ]
+  ],
+  "hosting": {
+    "public": ".",
+    "ignore": [
+      "firebase.json",
+      ".firebaserc",
+      "**/.*",
+      "functions/**",
+      "build/**",
+      "index-d*.html",
+      "index.-bak*"
+    ]
+  }
 }

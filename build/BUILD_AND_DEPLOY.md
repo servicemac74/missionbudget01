@@ -100,7 +100,16 @@ cp build/<out.html> index.html
 git add index.html
 git commit -m "Rebuild bill tracker from HANDOFF v<NN>"
 git push
+firebase deploy --only hosting --project mcdonald-budget-01
 ```
+
+**Updated 2026-12-06:** the `firebase deploy` line above is new and is
+now the official deploy step - this app is dual-hosted (see the repo's
+`README.md` **Hosting** section). `git push` alone still redeploys GitHub
+Pages automatically (unchanged, no separate action needed there), but it
+does **not** touch Firebase Hosting - that line has to be run explicitly,
+every time, or the official URL (`mcdonald-budget-01.web.app`) silently
+falls behind what GitHub Pages is serving.
 
 GitHub Pages serves whatever is at `index.html` on `main` - no separate
 deploy step. Push access is via Git Credential Manager (system-level
